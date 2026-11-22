@@ -1,0 +1,135 @@
+name: Deploy branch environment
+
+# Reusable per-branch deploy step. Renders the caller's k8s template
+# (e.g. infra/k8s/dev-template.yml with ${branch}/${sha} placeholders)
+# and commits the result to the infra repo, where Flux syncs it to the
+# cluster. Re pushing the same branch+tag is a no-op (no empty commits).
+#
+# The branch name is sanitized (lowercased, non [a-z0-9-] collapsed to '-',
+# truncated) so it is safe in k8s names, filenames, and DNS subdomains.
+# Destination file: <infra_dir>/<name>-<safe-branch>.yml
+#
+# Example caller (PR branch env, deploy job lives in the PR workflow):
+#   jobs:
+#     build:
+#       ... runs make build, uploads bin/ynafb-server as artifact `ynafb-server`
+#     image:
+#       needs: build
+#       uses: samuellando/actions/.github/workflows/build-push.yml@main
+#       with:
+#         image: ghcr.io/samuellando/ynafb
+#         file: Dockerfile
+#         artifact_name: ynafb-server
+#         artifact_path: bin
+#
+#     deploy:
+#       needs: image
+#       uses: samuellando/actions/.github/workflows/deploy-branch-env.yml@main
+#       with:
+#         template_file: infra/k8s/dev-template.yml
+#         infra_dir: apps/ynafb
+#         name: ynafb
+#         branch: ${{ github.head_ref }}
+#         tag: ${{ needs.image.outputs.image_tag }}
+#       secrets:
+#         INFRA_PAT: ${{ secrets.INFRA_PAT }}
+#
+# The caller must grant packages: write for the build job and hold an
+# INFRA_PAT secret (PAT with Contents RW on the infra repo).
+
+on:
+  workflow_call:
+    inputs:
+      template_file:
+        description: Template path in the caller repo (e.g. infra/k8s/dev-template.yml)
+        required: true
+        type: string
+      infra_dir:
+        description: Directory in the infra repo to write the rendered manifest to (e.g. apps/ynafb)
+        required: true
+        type: string
+      name:
+        description: Base name for the environment (rendered file is <infra_dir>/<name>-<branch>.yml)
+        required: true
+        type: string
+      branch:
+        description: Raw branch name (sanitized before use)
+        required: true
+        type: string
+      tag:
+        description: Image tag the project built and pushed (e.g. sha-74eb511)
+        required: true
+        type: string
+      infra_repo:
+        description: Infra repo to update (owner/repo)
+        required: false
+        default: samuellando/zelda-infra
+        type: string
+    secrets:
+      INFRA_PAT:
+        description: PAT with Contents RW on infra repo (GITHUB_TOKEN cannot push cross-repo)
+        required: true
+
+jobs:
+  deploy-branch-env:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@v4
+
+      - name: Checkout infra repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.infra_repo }}
+          token: ${{ secrets.INFRA_PAT }}
+          path: infra
+
+      - name: Render template into infra repo
+        env:
+          TEMPLATE_FILE: ${{ inputs.template_file }}
+          INFRA_DIR: ${{ inputs.infra_dir }}
+          NAME: ${{ inputs.name }}
+          BRANCH: ${{ inputs.branch }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          # Sanitize branch: lowercase, collapse non [a-z0-9-] to '-', trim
+          # leading/trailing '-', truncate (keeps hostnames short and valid).
+          SAFE_BRANCH=$(printf '%s' "$BRANCH" \
+            | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//; s/-+/-/g' \
+            | cut -c1-40 | sed -E 's/-+$//')
+          if [ -z "$SAFE_BRANCH" ]; then
+            echo "::error::Branch name sanitizes to empty string: $BRANCH"
+            exit 1
+          fi
+          echo "Branch '$BRANCH' -> '$SAFE_BRANCH'"
+
+          if [ ! -f "$TEMPLATE_FILE" ]; then
+            echo "::error::Template not found in caller repo: $TEMPLATE_FILE"
+            exit 1
+          fi
+
+          DEST="infra/$INFRA_DIR/$NAME-$SAFE_BRANCH.yml"
+          mkdir -p "$(dirname "$DEST")"
+          sed -e "s/\${branch}/$SAFE_BRANCH/g" -e "s/\${sha}/$TAG/g" \
+            "$TEMPLATE_FILE" > "$DEST"
+          if grep -n -F '${branch}\|${sha}' "$DEST"; then
+            echo "::error::Unsubstituted placeholders remain in $DEST"
+            exit 1
+          fi
+          echo "Wrote $DEST"
+
+      - name: Commit and push
+        working-directory: infra
+        run: |
+          git add -A
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Deploy ${{ inputs.name }} branch env ${{ inputs.branch }} (${{ inputs.tag }})"
+            git push
+          fi
