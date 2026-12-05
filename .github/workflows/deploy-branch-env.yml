@@ -29,10 +29,20 @@ name: Deploy branch environment
 #         template_file: infra/k8s/dev-template.yml
 #         infra_dir: apps/ynafb
 #         name: ynafb
-#         branch: ${{ github.head_ref }}
+#         branch: ${{ github.head_ref || github.ref_name }}
 #         tag: ${{ needs.image.outputs.image_tag }}
 #       secrets:
 #         INFRA_PAT: ${{ secrets.INFRA_PAT }}
+#
+#     preview:
+#       needs: [deploy]
+#       runs-on: ubuntu-latest
+#       permissions: { contents: read, deployments: write }
+#       environment:
+#         name: preview-ynafb-${{ needs.deploy.outputs.safe_branch }}
+#         url: https://${{ needs.deploy.outputs.safe_branch }}.ynafb.zelda.samuellando.com
+#       steps:
+#         - run: echo "preview at ${{ needs.deploy.outputs.safe_branch }}"
 #
 # The caller must grant packages: write for the build job and hold an
 # INFRA_PAT secret (PAT with Contents RW on the infra repo).
@@ -65,6 +75,10 @@ on:
         required: false
         default: samuellando/zelda-infra
         type: string
+    outputs:
+      safe_branch:
+        description: Sanitized branch name used in k8s names, filenames, and DNS (lowercased, non [a-z0-9-] collapsed, truncated to 40 chars)
+        value: ${{ jobs.deploy-branch-env.outputs.safe_branch }}
     secrets:
       INFRA_PAT:
         description: PAT with Contents RW on infra repo (GITHUB_TOKEN cannot push cross-repo)
@@ -73,6 +87,8 @@ on:
 jobs:
   deploy-branch-env:
     runs-on: ubuntu-latest
+    outputs:
+      safe_branch: ${{ steps.render.outputs.safe_branch }}
     permissions:
       contents: read
     steps:
@@ -87,6 +103,7 @@ jobs:
           path: infra
 
       - name: Render template into infra repo
+        id: render
         env:
           TEMPLATE_FILE: ${{ inputs.template_file }}
           INFRA_DIR: ${{ inputs.infra_dir }}
@@ -105,6 +122,7 @@ jobs:
             exit 1
           fi
           echo "Branch '$BRANCH' -> '$SAFE_BRANCH'"
+          echo "safe_branch=$SAFE_BRANCH" >> "$GITHUB_OUTPUT"
 
           if [ ! -f "$TEMPLATE_FILE" ]; then
             echo "::error::Template not found in caller repo: $TEMPLATE_FILE"
