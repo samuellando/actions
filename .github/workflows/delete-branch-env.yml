@@ -22,6 +22,21 @@ name: Delete branch environment
 #       secrets:
 #         INFRA_PAT: ${{ secrets.INFRA_PAT }}
 #
+#     deactivate-preview:
+#       if: github.event.ref_type == 'branch'
+#       needs: [cleanup-branch]
+#       runs-on: ubuntu-latest
+#       permissions: { contents: read, deployments: write }
+#       steps:
+#         - uses: actions/github-script@v7
+#           with:
+#             script: |
+#               const env = `preview-ynafb-${{ needs.cleanup-branch.outputs.safe_branch }}`;
+#               const { data: deployments } = await github.rest.repos.listDeployments({ ...context.repo, environment: env, per_page: 100 });
+#               for (const dep of deployments) {
+#                 await github.rest.repos.createDeploymentStatus({ ...context.repo, deployment_id: dep.id, state: 'inactive', description: 'Branch deleted, preview torn down' });
+#               }
+#
 # The caller holds an INFRA_PAT secret (PAT with Contents RW on infra repo).
 
 on:
@@ -44,6 +59,10 @@ on:
         required: false
         default: samuellando/zelda-infra
         type: string
+    outputs:
+      safe_branch:
+        description: Sanitized branch name used in k8s names, filenames, and DNS (lowercased, non [a-z0-9-] collapsed, truncated to 40 chars)
+        value: ${{ jobs.delete-branch-env.outputs.safe_branch }}
     secrets:
       INFRA_PAT:
         description: PAT with Contents RW on infra repo (GITHUB_TOKEN cannot push cross-repo)
@@ -52,6 +71,8 @@ on:
 jobs:
   delete-branch-env:
     runs-on: ubuntu-latest
+    outputs:
+      safe_branch: ${{ steps.remove.outputs.safe_branch }}
     permissions:
       contents: read
     steps:
@@ -63,6 +84,7 @@ jobs:
           path: infra
 
       - name: Remove rendered manifest
+        id: remove
         working-directory: infra
         env:
           INFRA_DIR: ${{ inputs.infra_dir }}
@@ -79,6 +101,7 @@ jobs:
             exit 1
           fi
           DEST="$INFRA_DIR/$NAME-$SAFE_BRANCH.yml"
+          echo "safe_branch=$SAFE_BRANCH" >> "$GITHUB_OUTPUT"
           if [ -f "$DEST" ]; then
             git rm "$DEST"
             echo "Removed $DEST"
